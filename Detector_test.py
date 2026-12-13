@@ -8,8 +8,8 @@ import os
 # 1. USER CONFIGURATION
 # =====================================================
 
-MODEL_PATH = r"C:/Users/Prince/VENVs/Calamansi/model/segment_best.pt"
-IMAGE_PATH = r"C:/Users/Prince/VENVs/Calamansi/image/test3.jpg"
+MODEL_PATH = r"model/segment_best.pt"
+IMAGE_PATH = r"image/test3.jpg"
 
 # ---------------------------------------------
 # YOLO DETECTION SETTINGS
