@@ -1,2 +1,5 @@
 image/*
+!image/.gitkeep
+
 results/*
+!results/.gitkeep
