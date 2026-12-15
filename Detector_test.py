@@ -1,6 +1,9 @@
 import os
+import json
 import time
 import threading
+import urllib.request
+from urllib.parse import urlparse
 
 import cv2
 import numpy as np
@@ -63,20 +66,35 @@ SHADOW_MIN_KEEP_RATIO = 0.30 # If less than this fraction survives, keep the ori
 # MEASUREMENT SETTINGS
 # ---------------------------------------------
 
-PIXELS_PER_CM = 45.0  # Temporary calibration
+# Scale: pixels per cm. This is only a placeholder default.
+# Run menu option 3 (Calibrate) once; it saves the real value to CALIBRATION_FILE,
+# which is loaded automatically every time the script starts.
+PIXELS_PER_CM = 47.0
+CALIBRATION_FILE = "calibration.json"
 
 # Valid calamansi size range. Anything outside MIN_MM..MAX_MM is ignored.
-#   SMALL  : MIN_MM       - SMALL_MAX_MM   (15 - 25 mm)
-#   MEDIUM : SMALL_MAX_MM - LARGE_MIN_MM   (25 - 30 mm)
-#   LARGE  : LARGE_MIN_MM - MAX_MM         (30 - 40 mm)
+# Only three sizes exist, with hard cutoffs and no in-between:
+#   SMALL  : MIN_MM       up to (not incl.) SMALL_MAX_MM   (15 - <25 mm)
+#   MEDIUM : SMALL_MAX_MM up to (not incl.) LARGE_MIN_MM   (25 - <30 mm)
+#   LARGE  : LARGE_MIN_MM up to MAX_MM                     (30 - 40 mm)
 MIN_MM = 15.0
 SMALL_MAX_MM = 25.0
 LARGE_MIN_MM = 30.0
 MAX_MM = 40.0
 
-# Borderline zone (+/-) around 25 mm only (small/medium). Set to 0 for a hard cutoff.
-# Medium/large has no borderline: below 30 mm is MEDIUM, 30 mm and above is LARGE.
-TOLERANCE_MM = 1.0
+# ---------------------------------------------
+# SUSTAINED DETECTION + ESP32 NOTIFY SETTINGS
+# ---------------------------------------------
+# A calamansi must keep the SAME size class for HOLD_SECONDS before anything
+# is sent. The message is POSTed to the ESP32-CAM, which forwards it to the Nano.
+
+SEND_RESULT = True
+ESP32_URL = "http://" + urlparse(CAMERA_IP).hostname + "/detect"   # same IP as the camera
+SEND_TIMEOUT_SEC = 2.0
+
+HOLD_SECONDS = 0.2       # TWEAK: how long the size must be sustained
+DROPOUT_TOLERANCE_SEC = 0.4 # Brief missed frames that do NOT reset the timer
+REARM_SECONDS = 1.5         # Fruit must be gone this long before the next send
 
 # ---------------------------------------------
 # DISPLAY SETTINGS
@@ -85,7 +103,7 @@ TOLERANCE_MM = 1.0
 SHOW_DEBUG = False        # Extra mask/contour windows (image mode only)
 
 DRAW_YOLO_BOX = False
-DRAW_CONTOUR = False
+DRAW_CONTOUR = True
 DRAW_CIRCLE = True
 DRAW_CENTER_DOT = False   # The small dot in the middle of the circle
 DRAW_REJECTED = False
@@ -94,12 +112,13 @@ DRAW_REJECTED = False
 # Examples: red (0, 0, 255) | green (0, 255, 0) | blue (255, 0, 0)
 #           yellow (0, 255, 255) | orange (0, 165, 255) | white (255, 255, 255)
 COLOR_CONTOUR = (255, 0, 0)    # Outline of the fruit (blue)
-COLOR_CIRCLE = (255, 255, 0)     # Measurement circle (green)
+COLOR_CIRCLE = (0, 255, 0)     # Measurement circle (green)
 COLOR_CENTER = (0, 0, 255)     # Center dot (red), only if DRAW_CENTER_DOT = True
 COLOR_LABEL = (0, 255, 0)      # "xx.x mm | SIZE" text (green)
 COLOR_YOLO_BOX = (255, 255, 0) # YOLO box, only if DRAW_YOLO_BOX = True
 
 SHOW_FPS = True
+SHOW_PIXEL_DIAMETER = False   # Adds the circle diameter in pixels to the label (for checking)
 
 # Output directory
 OUTPUT_FOLDER = "results"
@@ -112,24 +131,19 @@ OUTPUT_FOLDER = "results"
 class LatestFrameCamera:
     """Continuously reads the camera and keeps only the newest frame."""
 
+    RECONNECT_AFTER_SEC = 3.0   # stream URL only: reopen if no frame for this long
+
     def __init__(self, camera_index):
-        self.cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
+        self.camera_index = camera_index
+        self.is_stream = isinstance(camera_index, str)
+        self.cap = self._open()
 
         if not self.cap.isOpened():
             self.cap.release()
-            self.cap = cv2.VideoCapture(camera_index)
-
-        if not self.cap.isOpened():
             raise RuntimeError(
                 f"Could not open camera {camera_index}. "
                 "Check the connection or change CAMERA_INDEX."
             )
-
-        self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
-        self.cap.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
         self.lock = threading.Lock()
         self.frame = None
@@ -143,14 +157,44 @@ class LatestFrameCamera:
         fps = self.cap.get(cv2.CAP_PROP_FPS)
         print(f"[INFO] Camera: {w}x{h} @ {fps:.1f} FPS (reported)")
 
+    def _open(self):
+        if self.is_stream:
+            # Network stream (ESP32-CAM). DSHOW cannot open URLs, so use FFMPEG.
+            cap = cv2.VideoCapture(self.camera_index, cv2.CAP_FFMPEG)
+            if not cap.isOpened():
+                cap.release()
+                cap = cv2.VideoCapture(self.camera_index)
+        else:
+            cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
+            if not cap.isOpened():
+                cap.release()
+                cap = cv2.VideoCapture(self.camera_index)
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+            cap.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
+
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        return cap
+
     def _reader(self):
+        last_ok = time.time()
         while self.running:
             ok, frame = self.cap.read()
             if ok:
+                last_ok = time.time()
                 with self.lock:
                     self.frame = frame
             else:
                 time.sleep(0.005)
+                if self.is_stream and time.time() - last_ok > self.RECONNECT_AFTER_SEC:
+                    print("[WARNING] Stream lost, reconnecting...")
+                    with self.lock:
+                        self.frame = None   # never detect on a frozen old frame
+                    self.cap.release()
+                    time.sleep(1.0)
+                    self.cap = self._open()
+                    last_ok = time.time()
 
     def read(self):
         with self.lock:
@@ -269,18 +313,13 @@ def classify_size(diameter_mm):
     if diameter_mm > MAX_MM:
         return "OVERSIZE"
 
-    # 1 mm tolerance around 25 mm
-    if SMALL_MAX_MM - TOLERANCE_MM <= diameter_mm <= SMALL_MAX_MM + TOLERANCE_MM:
-        return "LARGE"
-
-    if diameter_mm < SMALL_MAX_MM - TOLERANCE_MM:
+    if diameter_mm < SMALL_MAX_MM:
         return "SMALL"
 
-    elif diameter_mm < LARGE_MIN_MM:
+    if diameter_mm < LARGE_MIN_MM:
         return "MEDIUM"
 
-    else:
-        return "LARGE"
+    return "LARGE"
 
 
 # =====================================================
@@ -350,7 +389,7 @@ def remove_shadow(image, roi_mask, x1, y1, x2, y2):
 def process_frame(model, image, verbose=False, debug=False):
     """
     Runs YOLO segmentation + shape validation + measurement on one image.
-    Returns (annotated_image, total, accepted, rejected).
+    Returns (annotated_image, total, accepted, rejected, detections).
     verbose: print per-detection details to the console (image mode).
     debug:   open extra debug windows (image mode only).
     """
@@ -376,6 +415,7 @@ def process_frame(model, image, verbose=False, debug=False):
     total_detections = 0
     accepted_detections = 0
     rejected_detections = 0
+    detections = []   # accepted calamansi: size class + diameter
 
     for result in results:
 
@@ -528,6 +568,7 @@ def process_frame(model, image, verbose=False, debug=False):
                 continue
 
             size = classify_size(diameter_mm)
+            detections.append({"size": size, "diameter_mm": diameter_mm})
 
             # =========================================
             # DRAW
@@ -546,6 +587,9 @@ def process_frame(model, image, verbose=False, debug=False):
                 cv2.rectangle(output, (x1, y1), (x2, y2), COLOR_YOLO_BOX, 2)
 
             label = f"{diameter_mm:.1f} mm | {size}"
+
+            if SHOW_PIXEL_DIAMETER:
+                label += f" ({diameter_pixels} px)"
 
             cv2.putText(
                 output,
@@ -590,11 +634,284 @@ def process_frame(model, image, verbose=False, debug=False):
                     contour_preview
                 )
 
-    return output, total_detections, accepted_detections, rejected_detections
+    return output, total_detections, accepted_detections, rejected_detections, detections
 
 
 # =====================================================
-# 6. RUN MODES
+# 6. CALIBRATION
+# =====================================================
+
+def load_calibration():
+    """Loads the saved scale (pixels per cm) if it exists."""
+    global PIXELS_PER_CM
+
+    if os.path.exists(CALIBRATION_FILE):
+        try:
+            with open(CALIBRATION_FILE, "r") as f:
+                data = json.load(f)
+            PIXELS_PER_CM = float(data["pixels_per_cm"])
+            print(f"[INFO] Calibration loaded: {PIXELS_PER_CM:.2f} px/cm")
+            return
+        except (OSError, ValueError, KeyError) as e:
+            print(f"[WARNING] Could not read {CALIBRATION_FILE}: {e}")
+
+    print(f"[WARNING] Using the placeholder scale ({PIXELS_PER_CM:.2f} px/cm). "
+          "Run option 3 to calibrate.")
+
+
+def grab_calibration_frame():
+    """Returns a frame to calibrate on (camera snapshot or the static image)."""
+
+    print("\nCalibrate from:")
+    print("1. Live camera frame")
+    print("2. Static image (IMAGE_PATH)")
+    source = input("Select: ").strip()
+
+    if source == "2":
+        frame = cv2.imread(IMAGE_PATH)
+        if frame is None:
+            print(f"[ERROR] Cannot find image: {IMAGE_PATH}")
+        return frame
+
+    camera = LatestFrameCamera(CAMERA_INDEX)
+
+    print("Place the ruler in view at the same height as the fruit.")
+    print("Press SPACE to freeze the frame, Q to cancel.")
+
+    try:
+        while True:
+            frame = camera.read()
+
+            if frame is None:
+                if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                    return None
+                continue
+
+            preview = frame.copy()
+            cv2.putText(
+                preview, "SPACE = freeze | Q = cancel", (12, 28),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2, cv2.LINE_AA
+            )
+            cv2.imshow("CALIBRATION", preview)
+
+            key = cv2.waitKey(1) & 0xFF
+
+            if key == 32:
+                return frame
+            if key in (ord("q"), 27):
+                return None
+    finally:
+        camera.release()
+        cv2.destroyAllWindows()
+
+
+def run_calibration():
+    """Click both ends of a known distance; saves pixels-per-cm."""
+    global PIXELS_PER_CM
+
+    try:
+        frame = grab_calibration_frame()
+    except RuntimeError as e:
+        print(f"[ERROR] {e}")
+        return
+
+    if frame is None:
+        print("[INFO] Calibration cancelled.")
+        return
+
+    points = []
+    window = "CALIBRATION - click both ends of the ruler"
+
+    def on_mouse(event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            if len(points) >= 2:
+                points.clear()
+            points.append((x, y))
+
+    cv2.namedWindow(window)
+    cv2.setMouseCallback(window, on_mouse)
+
+    print("\nClick the two ends of a known distance (e.g. 10 cm on a ruler).")
+    print("ENTER = confirm | R = reset points | Q/ESC = cancel")
+
+    confirmed = False
+
+    while True:
+        view = frame.copy()
+
+        for p in points:
+            cv2.circle(view, p, 5, (0, 0, 255), -1)
+
+        if len(points) == 2:
+            cv2.line(view, points[0], points[1], (0, 255, 255), 1)
+            dist = float(np.hypot(points[1][0] - points[0][0],
+                                  points[1][1] - points[0][1]))
+            msg = f"{dist:.1f} px | ENTER = confirm, R = reset"
+        else:
+            msg = f"Click point {len(points) + 1} of 2"
+
+        cv2.putText(
+            view, msg, (12, 28),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2, cv2.LINE_AA
+        )
+
+        cv2.imshow(window, view)
+        key = cv2.waitKey(20) & 0xFF
+
+        if key in (13, 10) and len(points) == 2:
+            confirmed = True
+            break
+        if key == ord("r"):
+            points.clear()
+        if key in (ord("q"), 27):
+            break
+
+    cv2.destroyAllWindows()
+
+    if not confirmed:
+        print("[INFO] Calibration cancelled.")
+        return
+
+    pixel_distance = float(np.hypot(points[1][0] - points[0][0],
+                                    points[1][1] - points[0][1]))
+
+    if pixel_distance < 10:
+        print("[ERROR] The two points are too close together.")
+        return
+
+    try:
+        real_mm = float(input("Real distance between the two points in mm (e.g. 100): ").strip())
+        if real_mm <= 0:
+            raise ValueError
+    except ValueError:
+        print("[ERROR] Enter a positive number.")
+        return
+
+    pixels_per_cm = pixel_distance / (real_mm / 10.0)
+
+    with open(CALIBRATION_FILE, "w") as f:
+        json.dump({
+            "pixels_per_cm": pixels_per_cm,
+            "reference_mm": real_mm,
+            "pixel_distance": pixel_distance
+        }, f, indent=2)
+
+    PIXELS_PER_CM = pixels_per_cm
+
+    print(f"\n[OK] {pixel_distance:.1f} px = {real_mm:.1f} mm")
+    print(f"[OK] Scale: {pixels_per_cm:.2f} px/cm  (saved to {CALIBRATION_FILE})")
+
+
+# =====================================================
+# 7a. SUSTAINED-SIZE TRIGGER + NOTIFIER
+# =====================================================
+
+class SustainedSizeTrigger:
+    """
+    Fires once when the same size class has been seen continuously for
+    HOLD_SECONDS. After firing it stays quiet until the fruit has been
+    gone for REARM_SECONDS, so one fruit sends one message.
+    With several fruits in view, the largest one is tracked.
+    """
+
+    def __init__(self, hold_s, dropout_s, rearm_s):
+        self.hold_s = hold_s
+        self.dropout_s = dropout_s
+        self.rearm_s = rearm_s
+        self.fired = False
+        self.sent_label = ""
+        self.gone_since = None
+        self._reset_timer()
+
+    def _reset_timer(self):
+        self.size = None
+        self.start = None
+        self.last_seen = None
+        self.diameters = []
+
+    def update(self, detections, now):
+        """Call once per frame. Returns None, or {'size', 'diameter_mm'} when it fires."""
+        best = max(detections, key=lambda d: d["diameter_mm"]) if detections else None
+
+        if best is None:
+            # Ignore short dropouts (YOLO flicker); reset only if truly gone.
+            if self.last_seen is not None and now - self.last_seen > self.dropout_s:
+                self._reset_timer()
+            if self.fired:
+                if self.gone_since is None:
+                    self.gone_since = now
+                elif now - self.gone_since >= self.rearm_s:
+                    self.fired = False
+                    self.gone_since = None
+            return None
+
+        self.gone_since = None
+        self.last_seen = now
+
+        if self.fired:
+            return None   # already reported this fruit; wait for it to leave
+
+        if best["size"] != self.size:
+            # New fruit or size class changed: restart the clock.
+            self.size = best["size"]
+            self.start = now
+            self.diameters = []
+
+        self.diameters.append(best["diameter_mm"])
+
+        if now - self.start >= self.hold_s:
+            event = {
+                "size": self.size,
+                "diameter_mm": float(np.median(self.diameters)),
+            }
+            self.fired = True
+            self.sent_label = self.size
+            return event
+
+        return None
+
+    def status(self, now):
+        """(text, BGR color) for the on-screen overlay."""
+        if self.fired:
+            return f"SENT: {self.sent_label}", (0, 255, 0)
+        if self.size is not None and self.start is not None:
+            return (f"HOLD {self.size}: {now - self.start:.1f}/{self.hold_s:.1f}s",
+                    (0, 255, 255))
+        return "No calamansi", (200, 200, 200)
+
+
+class Esp32Notifier:
+    """POSTs the result to the ESP32-CAM without blocking detection."""
+
+    def __init__(self, url, timeout):
+        self.url = url
+        self.timeout = timeout
+        print(f"[SEND] Results will be POSTed to {url}")
+
+    def send(self, size, diameter_mm):
+        # Example body: CALAMANSI,MEDIUM,27.3
+        payload = f"CALAMANSI,{size.replace(' ', '_')},{diameter_mm:.1f}"
+        threading.Thread(target=self._post, args=(payload,), daemon=True).start()
+
+    def _post(self, payload):
+        req = urllib.request.Request(
+            self.url,
+            data=payload.encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "text/plain"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                print(f"[SEND] '{payload}' -> HTTP {resp.status}")
+        except Exception as e:
+            print(f"[SEND] FAILED '{payload}': {e}")
+
+    def close(self):
+        pass
+
+
+# =====================================================
+# 7. RUN MODES
 # =====================================================
 
 def run_static_image(model):
@@ -605,7 +922,7 @@ def run_static_image(model):
         print(f"[ERROR] Cannot find image: {IMAGE_PATH}")
         return
 
-    output, total, accepted, rejected = process_frame(
+    output, total, accepted, rejected, _ = process_frame(
         model, image, verbose=True, debug=SHOW_DEBUG
     )
 
@@ -642,6 +959,9 @@ def run_live_camera(model):
     last_time = time.perf_counter()
     snapshot_count = 0
 
+    trigger = SustainedSizeTrigger(HOLD_SECONDS, DROPOUT_TOLERANCE_SEC, REARM_SECONDS)
+    notifier = Esp32Notifier(ESP32_URL, SEND_TIMEOUT_SEC) if SEND_RESULT else None
+
     print("[INFO] Live camera started.")
     print("[INFO] Press S to save a snapshot, Q or ESC to exit.")
 
@@ -655,9 +975,22 @@ def run_live_camera(model):
                     break
                 continue
 
-            output, total, accepted, rejected = process_frame(
+            output, total, accepted, rejected, detections = process_frame(
                 model, frame, verbose=False, debug=False
             )
+
+            t_now = time.perf_counter()
+            event = trigger.update(detections, t_now)
+
+            if event:
+                print(f"[TRIGGER] {event['size']} ({event['diameter_mm']:.1f} mm) "
+                      f"sustained for {HOLD_SECONDS:.1f}s")
+                if notifier:
+                    notifier.send(event["size"], event["diameter_mm"])
+
+            status_text, status_color = trigger.status(t_now)
+            cv2.putText(output, status_text, (12, 58), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.65, status_color, 2, cv2.LINE_AA)
 
             now = time.perf_counter()
             elapsed = now - last_time
@@ -695,11 +1028,13 @@ def run_live_camera(model):
 
     finally:
         camera.release()
+        if notifier:
+            notifier.close()
         cv2.destroyAllWindows()
 
 
 # =====================================================
-# 7. MAIN
+# 8. MAIN
 # =====================================================
 
 def main():
@@ -711,6 +1046,7 @@ def main():
     print("========================================")
     print("1. Static Image")
     print("2. Live Camera")
+    print("3. Calibrate scale (click two points on a ruler)")
     print("Q. Exit")
 
     choice = input("Select mode: ").strip().lower()
@@ -718,9 +1054,15 @@ def main():
     if choice == "q":
         return
 
-    if choice not in ("1", "2"):
+    if choice not in ("1", "2", "3"):
         print("[ERROR] Invalid selection.")
         return
+
+    if choice == "3":
+        run_calibration()
+        return
+
+    load_calibration()
 
     print("Loading YOLO segmentation model...")
     model = YOLO(MODEL_PATH)
