@@ -47,13 +47,34 @@ MIN_MASK_AREA = 100
 MIN_MASK_BOX_RATIO = 0.20
 
 # ---------------------------------------------
+# SHADOW REMOVAL SETTINGS
+# ---------------------------------------------
+# Removes dark (shadow) pixels from each YOLO mask before measuring.
+# A pixel is kept if its brightness (HSV "V") >= reference brightness * SHADOW_V_RATIO.
+
+REMOVE_SHADOW = True
+SHADOW_MAX_V = 35            # Pixels darker than this (0-255) count as shadow.
+                             # Raise to cut more shadow, lower if fruit gets clipped.
+SHADOW_CLOSE_ITER = 2        # Fills fruit highlights/dark spots inside the outline.
+SHADOW_OPEN_ITER = 2         # Removes thin leftover shadow edges.
+SHADOW_MIN_KEEP_RATIO = 0.30 # If less than this fraction survives, keep the original mask.
+
+# ---------------------------------------------
 # MEASUREMENT SETTINGS
 # ---------------------------------------------
 
 PIXELS_PER_CM = 45.0  # Temporary calibration
 
+# Valid calamansi size range. Anything outside MIN_MM..MAX_MM is ignored.
+#   SMALL  : MIN_MM       - SMALL_MAX_MM   (15 - 25 mm)
+#   MEDIUM : SMALL_MAX_MM - LARGE_MIN_MM   (25 - 30 mm)
+#   LARGE  : LARGE_MIN_MM - MAX_MM         (30 - 40 mm)
+MIN_MM = 15.0
 SMALL_MAX_MM = 25.0
 LARGE_MIN_MM = 30.0
+MAX_MM = 40.0
+
+# Borderline zone (+/-) around 25 and 30 mm. Set to 0 for hard cutoffs.
 TOLERANCE_MM = 1.0
 
 # ---------------------------------------------
@@ -65,7 +86,7 @@ SHOW_DEBUG = False        # Extra mask/contour windows (image mode only)
 DRAW_YOLO_BOX = False
 DRAW_CONTOUR = True
 DRAW_CIRCLE = True
-DRAW_REJECTED = True
+DRAW_REJECTED = False
 
 SHOW_FPS = True
 
@@ -231,6 +252,12 @@ def validate_shape(contour, bbox_area, mask_area):
 
 def classify_size(diameter_mm):
 
+    if diameter_mm < MIN_MM:
+        return "UNDERSIZE"
+
+    if diameter_mm > MAX_MM:
+        return "OVERSIZE"
+
     # 1 mm tolerance around 25 mm
     if SMALL_MAX_MM - TOLERANCE_MM <= diameter_mm <= SMALL_MAX_MM + TOLERANCE_MM:
         return "BORDERLINE S/M"
@@ -250,7 +277,67 @@ def classify_size(diameter_mm):
 
 
 # =====================================================
-# 5. PROCESS ONE FRAME / IMAGE
+# 5. SHADOW REMOVAL
+# =====================================================
+
+def remove_shadow(image, roi_mask, x1, y1, x2, y2):
+    """
+    Removes darker shadow pixels from a YOLO mask.
+    Returns a cleaned full-size mask (or the original mask if cleaning fails).
+    """
+    if x2 <= x1 or y2 <= y1:
+        return roi_mask
+
+    crop = image[y1:y2, x1:x2]
+    mask_crop = roi_mask[y1:y2, x1:x2]
+
+    inside = mask_crop > 0
+    original_pixels = int(np.count_nonzero(inside))
+
+    if original_pixels == 0:
+        return roi_mask
+
+    v_channel = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)[:, :, 2]
+
+    # Shadow is near-black; the fruit (even its darker side) is brighter.
+    keep = inside & (v_channel >= SHADOW_MAX_V)
+    keep = keep.astype(np.uint8) * 255
+
+    # Remove thin shadow leftovers, then fill small holes inside the fruit
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    keep = cv2.morphologyEx(
+        keep, cv2.MORPH_OPEN, kernel, iterations=SHADOW_OPEN_ITER
+    )
+    keep = cv2.morphologyEx(
+        keep, cv2.MORPH_CLOSE, kernel, iterations=SHADOW_CLOSE_ITER
+    )
+
+    contours, _ = cv2.findContours(
+        keep, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    if not contours:
+        return roi_mask
+
+    largest = max(contours, key=cv2.contourArea)
+
+    # Convex hull gives a smooth round outline (fruit is convex)
+    hull = cv2.convexHull(largest)
+
+    cleaned = np.zeros_like(keep)
+    cv2.drawContours(cleaned, [hull], -1, 255, -1)
+
+    # Safety: don't destroy the mask if almost nothing survived
+    if cv2.countNonZero(cleaned) < original_pixels * SHADOW_MIN_KEEP_RATIO:
+        return roi_mask
+
+    result = np.zeros_like(roi_mask)
+    result[y1:y2, x1:x2] = cleaned
+    return result
+
+
+# =====================================================
+# 6. PROCESS ONE FRAME / IMAGE
 # =====================================================
 
 def process_frame(model, image, verbose=False, debug=False):
@@ -403,8 +490,20 @@ def process_frame(model, image, verbose=False, debug=False):
 
             accepted_detections += 1
 
+            # Shadow-free contour is used ONLY for measuring/drawing,
+            # validation above already passed on YOLO's original mask.
+            measure_contour = contour
+
+            if REMOVE_SHADOW:
+                cleaned_mask = remove_shadow(image, roi_mask, x1, y1, x2, y2)
+                cleaned_contours, _ = cv2.findContours(
+                    cleaned_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                )
+                if cleaned_contours:
+                    measure_contour = max(cleaned_contours, key=cv2.contourArea)
+
             # Find enclosing circle
-            (cx, cy), radius = cv2.minEnclosingCircle(contour)
+            (cx, cy), radius = cv2.minEnclosingCircle(measure_contour)
 
             center = (int(cx), int(cy))
             radius = int(round(radius))
@@ -413,6 +512,14 @@ def process_frame(model, image, verbose=False, debug=False):
             diameter_cm = diameter_pixels / PIXELS_PER_CM
             diameter_mm = diameter_cm * 10
 
+            # Ignore anything outside the valid calamansi size range
+            if not (MIN_MM <= diameter_mm <= MAX_MM):
+                accepted_detections -= 1
+                rejected_detections += 1
+                log(f"IGNORED: {diameter_mm:.1f} mm is outside "
+                    f"{MIN_MM:.0f}-{MAX_MM:.0f} mm")
+                continue
+
             size = classify_size(diameter_mm)
 
             # =========================================
@@ -420,7 +527,7 @@ def process_frame(model, image, verbose=False, debug=False):
             # =========================================
 
             if DRAW_CONTOUR:
-                cv2.drawContours(output, [contour], -1, (255, 0, 0), 2)
+                cv2.drawContours(output, [measure_contour], -1, (255, 0, 0), 2)
 
             if DRAW_CIRCLE:
                 cv2.circle(output, center, radius, (0, 255, 0), 3)
@@ -552,7 +659,7 @@ def run_live_camera(model):
             if SHOW_FPS:
                 cv2.putText(
                     output,
-                    f"FPS: {fps:.1f} | Accepted: {accepted} | Rejected: {rejected}",
+                    f"FPS: {fps:.1f} | Calamansi: {accepted}",
                     (12, 28),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.65,
