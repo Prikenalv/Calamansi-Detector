@@ -69,7 +69,7 @@ SHADOW_MIN_KEEP_RATIO = 0.30 # If less than this fraction survives, keep the ori
 # Scale: pixels per cm. This is only a placeholder default.
 # Run menu option 3 (Calibrate) once; it saves the real value to CALIBRATION_FILE,
 # which is loaded automatically every time the script starts.
-PIXELS_PER_CM = 47.0
+PIXELS_PER_CM = 71.5
 CALIBRATION_FILE = "calibration.json"
 
 # Valid calamansi size range. Anything outside MIN_MM..MAX_MM is ignored.
@@ -94,7 +94,7 @@ SEND_TIMEOUT_SEC = 2.0
 
 HOLD_SECONDS = 0.2       # TWEAK: how long the size must be sustained
 DROPOUT_TOLERANCE_SEC = 0.4 # Brief missed frames that do NOT reset the timer
-REARM_SECONDS = 1.5         # Fruit must be gone this long before the next send
+REARM_SECONDS = 1        # Fruit must be gone this long before the next send
 
 # ---------------------------------------------
 # DISPLAY SETTINGS
