@@ -16,8 +16,8 @@ IMAGE_PATH = r"image/test3.jpg"
 # ---------------------------------------------
 # CAMERA SETTINGS (live mode)
 # ---------------------------------------------
-
-CAMERA_INDEX = 1
+CAMERA_IP = "http://192.168.137.192:81/stream"
+CAMERA_INDEX = CAMERA_IP
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
 CAMERA_FPS = 30
@@ -74,7 +74,8 @@ SMALL_MAX_MM = 25.0
 LARGE_MIN_MM = 30.0
 MAX_MM = 40.0
 
-# Borderline zone (+/-) around 25 and 30 mm. Set to 0 for hard cutoffs.
+# Borderline zone (+/-) around 25 mm only (small/medium). Set to 0 for a hard cutoff.
+# Medium/large has no borderline: below 30 mm is MEDIUM, 30 mm and above is LARGE.
 TOLERANCE_MM = 1.0
 
 # ---------------------------------------------
@@ -84,9 +85,19 @@ TOLERANCE_MM = 1.0
 SHOW_DEBUG = False        # Extra mask/contour windows (image mode only)
 
 DRAW_YOLO_BOX = False
-DRAW_CONTOUR = True
+DRAW_CONTOUR = False
 DRAW_CIRCLE = True
+DRAW_CENTER_DOT = False   # The small dot in the middle of the circle
 DRAW_REJECTED = False
+
+# Colors are BGR (Blue, Green, Red), each 0-255. OpenCV uses BGR, not RGB.
+# Examples: red (0, 0, 255) | green (0, 255, 0) | blue (255, 0, 0)
+#           yellow (0, 255, 255) | orange (0, 165, 255) | white (255, 255, 255)
+COLOR_CONTOUR = (255, 0, 0)    # Outline of the fruit (blue)
+COLOR_CIRCLE = (255, 255, 0)     # Measurement circle (green)
+COLOR_CENTER = (0, 0, 255)     # Center dot (red), only if DRAW_CENTER_DOT = True
+COLOR_LABEL = (0, 255, 0)      # "xx.x mm | SIZE" text (green)
+COLOR_YOLO_BOX = (255, 255, 0) # YOLO box, only if DRAW_YOLO_BOX = True
 
 SHOW_FPS = True
 
@@ -260,16 +271,12 @@ def classify_size(diameter_mm):
 
     # 1 mm tolerance around 25 mm
     if SMALL_MAX_MM - TOLERANCE_MM <= diameter_mm <= SMALL_MAX_MM + TOLERANCE_MM:
-        return "BORDERLINE S/M"
-
-    # 1 mm tolerance around 30 mm
-    if LARGE_MIN_MM - TOLERANCE_MM <= diameter_mm <= LARGE_MIN_MM + TOLERANCE_MM:
-        return "BORDERLINE M/L"
+        return "LARGE"
 
     if diameter_mm < SMALL_MAX_MM - TOLERANCE_MM:
         return "SMALL"
 
-    elif diameter_mm < LARGE_MIN_MM - TOLERANCE_MM:
+    elif diameter_mm < LARGE_MIN_MM:
         return "MEDIUM"
 
     else:
@@ -527,14 +534,16 @@ def process_frame(model, image, verbose=False, debug=False):
             # =========================================
 
             if DRAW_CONTOUR:
-                cv2.drawContours(output, [measure_contour], -1, (255, 0, 0), 2)
+                cv2.drawContours(output, [measure_contour], -1, COLOR_CONTOUR, 2)
 
             if DRAW_CIRCLE:
-                cv2.circle(output, center, radius, (0, 255, 0), 3)
-                cv2.circle(output, center, 4, (0, 0, 255), -1)
+                cv2.circle(output, center, radius, COLOR_CIRCLE, 3)
+
+            if DRAW_CENTER_DOT:
+                cv2.circle(output, center, 4, COLOR_CENTER, -1)
 
             if DRAW_YOLO_BOX:
-                cv2.rectangle(output, (x1, y1), (x2, y2), (255, 255, 0), 2)
+                cv2.rectangle(output, (x1, y1), (x2, y2), COLOR_YOLO_BOX, 2)
 
             label = f"{diameter_mm:.1f} mm | {size}"
 
@@ -544,7 +553,7 @@ def process_frame(model, image, verbose=False, debug=False):
                 (x1, max(y1 - 12, 25)),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.65,
-                (0, 255, 0),
+                COLOR_LABEL,
                 2
             )
 
